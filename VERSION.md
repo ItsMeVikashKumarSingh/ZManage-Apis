@@ -1,5 +1,9 @@
 # ZManage-APIs Changelog
 
+## [0.4.7] - 2026-12-05
+### Ecosystem Dependency Upgrade & Legacy Cleanup
+- Upgraded dependencies (@fastify/rate-limit v11, @fastify/swagger-ui v6, dotenv v18, vitest v5, typescript v6.0.3) and verified lint, build, and tests.
+
 ## [0.4.7] - 2026-11-13
 ### Security Hardening: BOLA / Tenant Context Hijacking & CORS Override Remediation
 - **BOLA Remediation in Client Auth Middleware (`src/middleware/clientAuth.ts`)**:
