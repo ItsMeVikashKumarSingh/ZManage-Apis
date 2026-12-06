@@ -5,7 +5,9 @@ import {
     deleteAllocation,
     getBookingCandidates,
     batchSyncBookings,
-    createOfflineBooking
+    createOfflineBooking,
+    updateAllocationStatus,
+    updateShiftAttendance
 } from '../controllers/allocationsController';
 
 export default async function allocationRoutes(app: FastifyInstance) {
@@ -14,6 +16,8 @@ export default async function allocationRoutes(app: FastifyInstance) {
     app.get('/sync-candidates', getBookingCandidates);
     app.post('/batch-sync', batchSyncBookings);
     app.post('/offline-booking', createOfflineBooking);
+    app.patch('/:id/status', updateAllocationStatus);
+    app.patch('/:id/shifts/:shiftId', updateShiftAttendance);
     app.delete('/:id', deleteAllocation);
 }
 

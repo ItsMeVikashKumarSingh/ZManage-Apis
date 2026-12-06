@@ -36,6 +36,24 @@ export async function settlePayout(request: FastifyRequest, reply: FastifyReply)
         notes?: string;
     };
 
+    const { data: existing, error: fetchError } = await supabase
+        .schema('zmanage')
+        .from('worker_payouts')
+        .select('id, payout_status')
+        .eq('id', id)
+        .eq('project_id', projectId)
+        .eq('deleted_flag', false)
+        .maybeSingle();
+
+    if (fetchError) return reply.code(500).send({ error: fetchError.message });
+    if (!existing) return reply.code(404).send({ error: 'Payout not found' });
+
+    if (existing.payout_status !== 'pending' && existing.payout_status !== 'approved') {
+        return reply.code(409).send({
+            error: `Cannot settle payout in '${existing.payout_status}' status. Only 'pending' or 'approved' payouts can be settled.`
+        });
+    }
+
     const { data, error } = await supabase
         .schema('zmanage')
         .from('worker_payouts')
@@ -49,6 +67,7 @@ export async function settlePayout(request: FastifyRequest, reply: FastifyReply)
         })
         .eq('id', id)
         .eq('project_id', projectId)
+        .in('payout_status', ['pending', 'approved'])
         .select()
         .single();
 

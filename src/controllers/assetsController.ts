@@ -111,6 +111,9 @@ export async function createAsset(request: FastifyRequest, reply: FastifyReply) 
     return reply.code(201).send({ success: true, asset: data });
 }
 
+const ALLOWED_ASSET_STATUSES = new Set(['available', 'on_shoot', 'maintenance', 'retired', 'lost']);
+const ALLOWED_ASSET_CONDITIONS = new Set(['excellent', 'good', 'fair', 'damaged', 'in_repair']);
+
 export async function updateAsset(request: FastifyRequest, reply: FastifyReply) {
     const { projectId } = request.tenantContext!;
     const { id } = request.params as { id: string };
@@ -130,6 +133,31 @@ export async function updateAsset(request: FastifyRequest, reply: FastifyReply) 
 
     if (!existingAsset) {
         return reply.code(404).send({ error: 'Asset not found' });
+    }
+
+    if (body.condition !== undefined && !ALLOWED_ASSET_CONDITIONS.has(body.condition)) {
+        return reply.code(400).send({ error: `Invalid asset condition '${body.condition}'` });
+    }
+
+    if (body.status !== undefined && body.status !== existingAsset.status) {
+        if (!ALLOWED_ASSET_STATUSES.has(body.status)) {
+            return reply.code(400).send({ error: `Invalid asset status '${body.status}'` });
+        }
+        const { data: activeLock } = await supabase
+            .schema('zmanage')
+            .from('asset_locks')
+            .select('id, status')
+            .eq('asset_id', id)
+            .eq('deleted_flag', false)
+            .in('status', ['locked', 'checked_out'])
+            .limit(1)
+            .maybeSingle();
+
+        if (activeLock) {
+            return reply.code(409).send({
+                error: `Cannot manually override asset status while lock '${activeLock.status}' is active. Use checkout/checkin endpoints.`
+            });
+        }
     }
 
     const updatePayload: Record<string, any> = {
@@ -236,7 +264,42 @@ export async function checkAssetAvailability(request: FastifyRequest, reply: Fas
 export async function checkoutAsset(request: FastifyRequest, reply: FastifyReply) {
     const { projectId } = request.tenantContext!;
     const { id } = request.params as { id: string };
-    const { allocation_id } = request.body as { allocation_id: string };
+    const { allocation_id } = (request.body || {}) as { allocation_id?: string };
+
+    const { data: existingAsset } = await supabase
+        .schema('zmanage')
+        .from('assets')
+        .select('id, status')
+        .eq('id', id)
+        .eq('project_id', projectId)
+        .maybeSingle();
+
+    if (!existingAsset) {
+        return reply.code(404).send({ error: 'Asset not found' });
+    }
+
+    if (existingAsset.status !== 'available') {
+        return reply.code(409).send({
+            error: `Cannot checkout asset from status '${existingAsset.status}'. Asset must be 'available'.`
+        });
+    }
+
+    if (allocation_id) {
+        const { data: existingLock } = await supabase
+            .schema('zmanage')
+            .from('asset_locks')
+            .select('id, status')
+            .eq('asset_id', id)
+            .eq('allocation_id', allocation_id)
+            .eq('deleted_flag', false)
+            .maybeSingle();
+
+        if (existingLock && existingLock.status !== 'locked') {
+            return reply.code(409).send({
+                error: `Cannot checkout lock from status '${existingLock.status}'. Expected 'locked'.`
+            });
+        }
+    }
 
     const { data, error } = await supabase
         .schema('zmanage')
@@ -249,23 +312,25 @@ export async function checkoutAsset(request: FastifyRequest, reply: FastifyReply
 
     if (error) return reply.code(400).send({ error: error.message });
 
-    // Update lock status
-    await supabase
-        .schema('zmanage')
-        .from('asset_locks')
-        .update({
-            status: 'checked_out',
-            checked_out_at: new Date().toISOString(),
-            updated_at: new Date().toISOString()
-        })
-        .eq('asset_id', id)
-        .eq('allocation_id', allocation_id);
+    if (allocation_id) {
+        await supabase
+            .schema('zmanage')
+            .from('asset_locks')
+            .update({
+                status: 'checked_out',
+                checked_out_at: new Date().toISOString(),
+                updated_at: new Date().toISOString()
+            })
+            .eq('asset_id', id)
+            .eq('allocation_id', allocation_id)
+            .eq('status', 'locked');
+    }
 
     logAuditEvent(request, 'ASSET_CHECKOUT', 'ASSET', {
         asset_id: id,
         name: data.name,
         code: data.code,
-        allocation_id
+        allocation_id: allocation_id || null
     });
 
     return reply.send({ success: true, asset: data });
@@ -274,7 +339,11 @@ export async function checkoutAsset(request: FastifyRequest, reply: FastifyReply
 export async function checkinAsset(request: FastifyRequest, reply: FastifyReply) {
     const { projectId } = request.tenantContext!;
     const { id } = request.params as { id: string };
-    const { condition, return_notes } = request.body as { condition?: string; return_notes?: string };
+    const { condition, return_notes } = (request.body || {}) as { condition?: string; return_notes?: string };
+
+    if (condition !== undefined && !ALLOWED_ASSET_CONDITIONS.has(condition)) {
+        return reply.code(400).send({ error: `Invalid return condition '${condition}'` });
+    }
 
     const { data: existingAsset } = await supabase
         .schema('zmanage')
@@ -286,6 +355,12 @@ export async function checkinAsset(request: FastifyRequest, reply: FastifyReply)
 
     if (!existingAsset) {
         return reply.code(404).send({ error: 'Asset not found' });
+    }
+
+    if (existingAsset.status !== 'on_shoot' && existingAsset.status !== 'in_use') {
+        return reply.code(409).send({
+            error: `Cannot checkin asset from status '${existingAsset.status}'. Asset must be 'on_shoot'.`
+        });
     }
 
     const currentSpecs = existingAsset.specs || {};
@@ -314,12 +389,17 @@ export async function checkinAsset(request: FastifyRequest, reply: FastifyReply)
 
     currentSpecs.notes_history = notesHistory;
 
+    const resolvedCondition = condition || 'excellent';
+    const nextStatus = (resolvedCondition === 'in_repair' || resolvedCondition === 'damaged')
+        ? 'maintenance'
+        : 'available';
+
     const { data, error } = await supabase
         .schema('zmanage')
         .from('assets')
         .update({
-            status: 'available',
-            condition: condition || 'excellent',
+            status: nextStatus,
+            condition: resolvedCondition,
             maintenance_notes: trimmedReturnNote || existingAsset.maintenance_notes,
             specs: currentSpecs,
             updated_at: new Date().toISOString()

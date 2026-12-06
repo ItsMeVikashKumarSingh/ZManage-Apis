@@ -486,4 +486,129 @@ export async function createOfflineBooking(request: FastifyRequest, reply: Fasti
     });
 }
 
+const ALLOWED_ALLOCATION_TRANSITIONS: Record<string, string[]> = {
+    tentative: ['confirmed', 'cancelled'],
+    confirmed: ['in_progress', 'completed', 'cancelled'],
+    in_progress: ['completed', 'cancelled'],
+    completed: [],
+    cancelled: []
+};
+
+const ALLOWED_SHIFT_TRANSITIONS: Record<string, string[]> = {
+    scheduled: ['confirmed', 'checked_in', 'wrap_done', 'no_show'],
+    confirmed: ['checked_in', 'wrap_done', 'no_show'],
+    checked_in: ['wrap_done'],
+    wrap_done: [],
+    no_show: []
+};
+
+export async function updateAllocationStatus(request: FastifyRequest, reply: FastifyReply) {
+    const { projectId } = request.tenantContext!;
+    const { id } = request.params as { id: string };
+    const { status: nextStatus } = (request.body || {}) as { status?: string };
+
+    if (!nextStatus || !(nextStatus in ALLOWED_ALLOCATION_TRANSITIONS)) {
+        return reply.code(400).send({ error: `Invalid allocation status '${nextStatus}'` });
+    }
+
+    const { data: existing, error: fetchError } = await supabase
+        .schema('zmanage')
+        .from('allocations')
+        .select('id, status')
+        .eq('id', id)
+        .eq('project_id', projectId)
+        .eq('deleted_flag', false)
+        .maybeSingle();
+
+    if (fetchError) return reply.code(500).send({ error: fetchError.message });
+    if (!existing) return reply.code(404).send({ error: 'Allocation not found' });
+
+    const allowed = ALLOWED_ALLOCATION_TRANSITIONS[existing.status] || [];
+    if (!allowed.includes(nextStatus)) {
+        return reply.code(409).send({
+            error: `Illegal allocation transition: '${existing.status}' -> '${nextStatus}'`
+        });
+    }
+
+    const now = new Date().toISOString();
+    const { data, error } = await supabase
+        .schema('zmanage')
+        .from('allocations')
+        .update({ status: nextStatus, updated_at: now })
+        .eq('id', id)
+        .eq('project_id', projectId)
+        .select()
+        .single();
+
+    if (error) return reply.code(400).send({ error: error.message });
+
+    if (nextStatus === 'cancelled') {
+        await supabase
+            .schema('zmanage')
+            .from('asset_locks')
+            .update({ status: 'released', updated_at: now })
+            .eq('allocation_id', id)
+            .in('status', ['locked', 'checked_out']);
+    }
+
+    logAuditEvent(request, 'ALLOCATION_STATUS_UPDATED', 'ALLOCATION', {
+        allocation_id: id,
+        from: existing.status,
+        to: nextStatus
+    });
+
+    return reply.send({ success: true, allocation: data });
+}
+
+export async function updateShiftAttendance(request: FastifyRequest, reply: FastifyReply) {
+    const { projectId } = request.tenantContext!;
+    const { id, shiftId } = request.params as { id: string; shiftId: string };
+    const { attendance_status: nextStatus } = (request.body || {}) as { attendance_status?: string };
+
+    if (!nextStatus || !(nextStatus in ALLOWED_SHIFT_TRANSITIONS)) {
+        return reply.code(400).send({ error: `Invalid attendance_status '${nextStatus}'` });
+    }
+
+    const { data: existing, error: fetchError } = await supabase
+        .schema('zmanage')
+        .from('worker_shifts')
+        .select('id, attendance_status')
+        .eq('id', shiftId)
+        .eq('allocation_id', id)
+        .eq('project_id', projectId)
+        .eq('deleted_flag', false)
+        .maybeSingle();
+
+    if (fetchError) return reply.code(500).send({ error: fetchError.message });
+    if (!existing) return reply.code(404).send({ error: 'Worker shift not found' });
+
+    const allowed = ALLOWED_SHIFT_TRANSITIONS[existing.attendance_status] || [];
+    if (!allowed.includes(nextStatus)) {
+        return reply.code(409).send({
+            error: `Illegal shift attendance transition: '${existing.attendance_status}' -> '${nextStatus}'`
+        });
+    }
+
+    const { data, error } = await supabase
+        .schema('zmanage')
+        .from('worker_shifts')
+        .update({ attendance_status: nextStatus, updated_at: new Date().toISOString() })
+        .eq('id', shiftId)
+        .eq('allocation_id', id)
+        .eq('project_id', projectId)
+        .select()
+        .single();
+
+    if (error) return reply.code(400).send({ error: error.message });
+
+    logAuditEvent(request, 'SHIFT_ATTENDANCE_UPDATED', 'ALLOCATION', {
+        allocation_id: id,
+        shift_id: shiftId,
+        from: existing.attendance_status,
+        to: nextStatus
+    });
+
+    return reply.send({ success: true, shift: data });
+}
+
 

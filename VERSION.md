@@ -1,5 +1,11 @@
 # ZManage-APIs Changelog
 
+## [0.4.8] - 2026-12-06
+### State Machine Hardening & Transition Guards
+- Guarded `updateAsset`, `checkoutAsset`, and `checkinAsset` against active `asset_locks` overrides and invalid status transitions (`409 Conflict`).
+- Guarded `settlePayout` against double-settlement on already `'paid'` or `'cancelled'` payouts.
+- Added `PATCH /allocations/:id/status` and `PATCH /allocations/:id/shifts/:shiftId` with explicit transition tables (`tests/stateTransitions.test.ts`: 6 passing tests).
+
 ## [0.4.7] - 2026-12-05
 ### Ecosystem Dependency Upgrade & Legacy Cleanup
 - Upgraded dependencies (@fastify/rate-limit v11, @fastify/swagger-ui v6, dotenv v18, vitest v5, typescript v6.0.3) and verified lint, build, and tests.
